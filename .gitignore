@@ -1,0 +1,8 @@
+# Build artifacts
+*.o
+*.out
+a.out
+*.exe
+
+# Editor
+.vscode/
