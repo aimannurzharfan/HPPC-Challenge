@@ -1,6 +1,4 @@
 // 2D heat diffusion (Jacobi iteration), MPI version.
-// The rows are split into contiguous blocks, one per process, and each block
-// carries a ghost row above and below that is refreshed every step.
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,12 +10,11 @@
 #define MAX_ITER 10000
 #define TOLERANCE 1e-6
 
-// Message tags: edge row going up to rank-1, or down to rank+1.
+//edge row going up to rank-1, or down to rank+1.
 #define TAG_UP   0
 #define TAG_DOWN 1
 
-// Allocate "rows" rows of NY doubles; one malloc per row so a whole row can be
-// sent in a single message.
+// Allocate "rows" rows of NY doubles; one malloc per row so a whole row can be sent in a single message
 static double **grid_alloc(int rows) {
     double **g = (double **)malloc(rows * sizeof(double *));
     for (int r = 0; r < rows; r++)
@@ -31,7 +28,7 @@ static void grid_free(double **g, int rows) {
 }
 
 // Set up this block: zero everything (ghost rows included), set the hot border,
-// then drop the centre heat source on whichever rank owns that global row.
+// then drop the centre heat source on whichever rank owns that global row
 static void init_block(double **g, double **ng, int nrows, int gstart) {
     for (int r = 0; r < nrows + 2; r++)
         for (int c = 0; c < NY; c++)
@@ -55,8 +52,7 @@ static void init_block(double **g, double **ng, int nrows, int gstart) {
     }
 }
 
-// Blocking halo exchange. Even ranks send then receive, odd ranks receive then
-// send; opposite parity on the two ends keeps this deadlock-free.
+// Blocking halo exchange. Even ranks send then receive, odd ranks receive then send opposite parity on the two ends keeps this deadlock-free
 static void exchange_halo(double **g, int nrows, int north, int south,
                           int nprocs, int rank) {
     MPI_Status st;
@@ -81,7 +77,7 @@ static void exchange_halo(double **g, int nrows, int north, int south,
     }
 }
 
-// One Jacobi update over local rows first..last.
+// One Jacobi update over local rows
 static void sweep(double **dst, double **src, int first, int last) {
     for (int r = first; r <= last; r++)
         for (int c = 1; c < NY - 1; c++)
@@ -89,7 +85,7 @@ static void sweep(double **dst, double **src, int first, int last) {
                          src[r][c - 1] + src[r][c + 1]) / 4.0;
 }
 
-// Largest change over local rows first..last.
+// Largest change over local rows
 static double max_change(double **dst, double **src, int first, int last) {
     double m = 0.0;
     for (int r = first; r <= last; r++)
@@ -107,8 +103,7 @@ int main(int argc, char **argv) {
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
     MPI_Comm_size(MPI_COMM_WORLD, &nprocs);
 
-    // Hand each rank a contiguous block of rows; the first (NX % nprocs) ranks
-    // take one extra. gstart is the global index of this rank's first real row.
+    // Hand each rank a block of rows; the first (NX % nprocs) ranks take one extra. gstart is the global index of this rank's first real row
     int chunk  = NX / nprocs;
     int extra  = NX % nprocs;
     int nrows  = chunk + (rank < extra ? 1 : 0);
@@ -121,8 +116,7 @@ int main(int argc, char **argv) {
     int north = rank - 1;
     int south = rank + 1;
 
-    // Decide once which local rows are interior (global boundary rows excluded),
-    // so the sweep never has to retest the boundary every iteration.
+    // Decide once which local rows are interior (global boundary rows excluded), so the sweep never has to retest the boundary every iteration
     int first = (gstart == 0) ? 2 : 1;
     int last  = (gstart + nrows - 1 == NX - 1) ? nrows - 1 : nrows;
 
@@ -136,7 +130,7 @@ int main(int argc, char **argv) {
         sweep(new_grid, grid, first, last);
 
         double local_diff = max_change(new_grid, grid, first, last);
-        // Global max so every rank agrees and they all stop together.
+        // Global max so every rank agrees and they all stop together
         MPI_Allreduce(&local_diff, &max_diff, 1, MPI_DOUBLE, MPI_MAX,
                       MPI_COMM_WORLD);
 

@@ -1,7 +1,4 @@
-// 2D heat diffusion (Jacobi iteration), optimized MPI version.
-// Same row decomposition as heat_mpi.c with two changes: the largest change is
-// found inside the sweep, and the halo exchange is non-blocking so the inner
-// rows update while the ghost rows are still travelling. Result is unchanged.
+// 2D heat diffusion (Jacobi iteration), optimized MPI version
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,7 +10,7 @@
 #define MAX_ITER 10000
 #define TOLERANCE 1e-6
 
-// Message tags: edge row going up to rank-1, or down to rank+1.
+//edge row going up to rank-1, or down to rank+1
 #define TAG_UP   0
 #define TAG_DOWN 1
 
@@ -29,7 +26,7 @@ static void grid_free(double **g, int rows) {
     free(g);
 }
 
-// Zero the block, set the hot border, place the centre heat source.
+// Zero the block, set the hot border, place the centre heat source
 static void init_block(double **g, double **ng, int nrows, int gstart) {
     for (int r = 0; r < nrows + 2; r++)
         for (int c = 0; c < NY; c++)
@@ -53,7 +50,7 @@ static void init_block(double **g, double **ng, int nrows, int gstart) {
     }
 }
 
-// Post the non-blocking receives/sends for the ghost rows; return request count.
+// Post the non-blocking receives/sends for the ghost rows; return request count
 static int post_halo(double **g, int nrows, int north, int south,
                      int nprocs, MPI_Request *reqs) {
     int n = 0;
@@ -68,7 +65,7 @@ static int post_halo(double **g, int nrows, int north, int south,
     return n;
 }
 
-// Update rows first..last and return the largest change, fused in one pass.
+// Update rows and return the largest change, fused in one pass
 static double sweep_rows(double **dst, double **src, int first, int last) {
     double m = 0.0;
     for (int r = first; r <= last; r++)
@@ -100,12 +97,11 @@ int main(int argc, char **argv) {
     int north = rank - 1;
     int south = rank + 1;
 
-    // Interior local rows (global boundary excluded), worked out once.
+    // Interior local rows
     int first = (gstart == 0) ? 2 : 1;
     int last  = (gstart + nrows - 1 == NX - 1) ? nrows - 1 : nrows;
 
-    // Inner rows do not touch a ghost row, so they can update during the
-    // exchange. Edge rows (1 and nrows) wait for their ghost row first.
+    // Inner rows do not touch a ghost row, so they can update during the exchange
     int in_first = first > 2 ? first : 2;
     int in_last  = last < nrows - 1 ? last : nrows - 1;
 
@@ -123,17 +119,17 @@ int main(int argc, char **argv) {
         MPI_Status  stats[4];
         int nreq = post_halo(grid, nrows, north, south, nprocs, reqs);
 
-        // Overlap: compute the inner rows while the ghost rows are in flight.
+        //compute the inner rows while the ghost rows are in flight
         double local_diff = sweep_rows(new_grid, grid, in_first, in_last);
 
-        // Now the ghost rows have arrived; finish the edge rows.
+        //Now the ghost rows have arrived; finish the edge rows
         MPI_Waitall(nreq, reqs, stats);
         for (int e = 0; e < nedge; e++) {
             double d = sweep_rows(new_grid, grid, edge[e], edge[e]);
             if (d > local_diff) local_diff = d;
         }
 
-        // Global max so every rank agrees and they all stop together.
+        //Global max so every rank agrees and they all stop together
         MPI_Allreduce(&local_diff, &max_diff, 1, MPI_DOUBLE, MPI_MAX,
                       MPI_COMM_WORLD);
 
