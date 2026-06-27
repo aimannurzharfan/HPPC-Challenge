@@ -11,12 +11,19 @@ all: heat_mpi
 heat_mpi: src/heat_mpi.c
 	$(CC) $(CFLAGS) -o heat_mpi src/heat_mpi.c $(LIBM)
 
-# Run the MPI version (override N on the command line, e.g. make run-mpi N=4)
+# Part 2 - optimized MPI version
+optimized: heat_mpi_optimized
+heat_mpi_optimized: src/heat_mpi_optimized.c
+	$(CC) $(CFLAGS) -o heat_mpi_optimized src/heat_mpi_optimized.c $(LIBM)
+
+# Run the MPI versions (override N on the command line, e.g. make run-mpi N=4)
 N ?= 4
 run-mpi: heat_mpi
 	mpirun -np $(N) ./heat_mpi
+run-opt: heat_mpi_optimized
+	mpirun -np $(N) ./heat_mpi_optimized
 
 clean:
-	rm -f heat_mpi
+	rm -f heat_mpi heat_mpi_optimized
 
-.PHONY: all run-mpi clean
+.PHONY: all optimized run-mpi run-opt clean
