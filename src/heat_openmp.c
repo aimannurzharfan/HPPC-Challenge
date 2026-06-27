@@ -51,7 +51,8 @@ int main() {
 
     initialize(grid, new_grid);
 
-    // Wall-clock time for the iteration loop (not CPU time).
+    // omp_get_wtime() returns wall-clock time in seconds.
+    // Ref: Chapman, Jost & van der Pas, "Using OpenMP", MIT Press, 2007.
     double start = omp_get_wtime();
 
     int iter = 0;
