@@ -1,183 +1,157 @@
 // 2D heat diffusion (Jacobi iteration), optimized MPI version.
-// Same row decomposition and ghost rows as heat_mpi.c, with two changes:
-//   1. The largest change is found inside the sweep instead of in a second pass.
-//   2. The halo exchange uses non-blocking sends/receives, so the interior rows
-//      can be updated while the ghost rows are still in transit.
-// The result is the same as the plain MPI version.
+// Same row decomposition as heat_mpi.c with two changes: the largest change is
+// found inside the sweep, and the halo exchange is non-blocking so the inner
+// rows update while the ghost rows are still travelling. Result is unchanged.
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
 #include <mpi.h>
 
-#define NX 1000      // Grid dimension in X direction (number of rows)
-#define NY 1000      // Grid dimension in Y direction (number of columns)
+#define NX 1000
+#define NY 1000
 #define MAX_ITER 10000
 #define TOLERANCE 1e-6
 
-// Tags for the halo exchange: a row sent up to rank-1, or down to rank+1.
+// Message tags: edge row going up to rank-1, or down to rank+1.
 #define TAG_UP   0
 #define TAG_DOWN 1
 
-// Allocate a grid of nrows x NY. Each row is its own malloc so a whole row can be
-// sent in one go as NY doubles.
-double **allocate_local_grid(int nrows) {
-    double **grid = (double **)malloc(nrows * sizeof(double *));
-    for (int i = 0; i < nrows; i++) {
-        grid[i] = (double *)malloc(NY * sizeof(double));
-    }
-    return grid;
+static double **grid_alloc(int rows) {
+    double **g = (double **)malloc(rows * sizeof(double *));
+    for (int r = 0; r < rows; r++)
+        g[r] = (double *)malloc(NY * sizeof(double));
+    return g;
 }
 
-// Free a local grid of "nrows" rows.
-void free_local_grid(double **grid, int nrows) {
-    for (int i = 0; i < nrows; i++) free(grid[i]);
-    free(grid);
+static void grid_free(double **g, int rows) {
+    for (int r = 0; r < rows; r++) free(g[r]);
+    free(g);
+}
+
+// Zero the block, set the hot border, place the centre heat source.
+static void init_block(double **g, double **ng, int nrows, int gstart) {
+    for (int r = 0; r < nrows + 2; r++)
+        for (int c = 0; c < NY; c++)
+            g[r][c] = ng[r][c] = 0.0;
+
+    for (int r = 1; r <= nrows; r++) {
+        int grow = gstart + r - 1;            // global row index of local row r
+        for (int c = 0; c < NY; c++) {
+            if (grow == 0 || grow == NX - 1 || c == 0 || c == NY - 1) {
+                g[r][c]  = 100.0;
+                ng[r][c] = 100.0;
+            }
+        }
+    }
+
+    int centre = NX / 2;
+    if (centre >= gstart && centre <= gstart + nrows - 1) {
+        int r = centre - gstart + 1;
+        g[r][NY / 2]  = 200.0;
+        ng[r][NY / 2] = 200.0;
+    }
+}
+
+// Post the non-blocking receives/sends for the ghost rows; return request count.
+static int post_halo(double **g, int nrows, int north, int south,
+                     int nprocs, MPI_Request *reqs) {
+    int n = 0;
+    if (north >= 0) {
+        MPI_Irecv(g[0], NY, MPI_DOUBLE, north, TAG_DOWN, MPI_COMM_WORLD, &reqs[n++]);
+        MPI_Isend(g[1], NY, MPI_DOUBLE, north, TAG_UP,   MPI_COMM_WORLD, &reqs[n++]);
+    }
+    if (south < nprocs) {
+        MPI_Irecv(g[nrows + 1], NY, MPI_DOUBLE, south, TAG_UP,   MPI_COMM_WORLD, &reqs[n++]);
+        MPI_Isend(g[nrows],     NY, MPI_DOUBLE, south, TAG_DOWN, MPI_COMM_WORLD, &reqs[n++]);
+    }
+    return n;
+}
+
+// Update rows first..last and return the largest change, fused in one pass.
+static double sweep_rows(double **dst, double **src, int first, int last) {
+    double m = 0.0;
+    for (int r = first; r <= last; r++)
+        for (int c = 1; c < NY - 1; c++) {
+            dst[r][c] = (src[r - 1][c] + src[r + 1][c] +
+                         src[r][c - 1] + src[r][c + 1]) / 4.0;
+            double d = fabs(dst[r][c] - src[r][c]);
+            if (d > m) m = d;
+        }
+    return m;
 }
 
 int main(int argc, char **argv) {
     MPI_Init(&argc, &argv);
 
-    int rank, size;
+    int rank, nprocs;
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    MPI_Comm_size(MPI_COMM_WORLD, &nprocs);
 
-    // Split the rows between processes. The first (NX % size) ranks get one extra
-    // row. offset is the global index of this rank's first real row. Works for any
-    // size, including 1.
-    int base      = NX / size;
-    int remainder = NX % size;
-    int local_nrows = base + (rank < remainder ? 1 : 0);
-    int offset      = rank * base + (rank < remainder ? rank : remainder);
+    int chunk  = NX / nprocs;
+    int extra  = NX % nprocs;
+    int nrows  = chunk + (rank < extra ? 1 : 0);
+    int gstart = rank * chunk + (rank < extra ? rank : extra);
 
-    // Real rows are 1..local_nrows; row 0 and row local_nrows+1 are ghost rows.
-    int total_rows = local_nrows + 2;
-    double **grid     = allocate_local_grid(total_rows);
-    double **new_grid = allocate_local_grid(total_rows);
+    double **grid     = grid_alloc(nrows + 2);
+    double **new_grid = grid_alloc(nrows + 2);
+    init_block(grid, new_grid, nrows, gstart);
 
-    // Same init as the serial code, but using global indices: local row li is
-    // global row gi = offset + li - 1. Border cells are hot (100.0), interior cold.
-    for (int li = 1; li <= local_nrows; li++) {
-        int gi = offset + li - 1;
-        for (int j = 0; j < NY; j++) {
-            if (gi == 0 || gi == NX-1 || j == 0 || j == NY-1) {
-                grid[li][j]     = 100.0;   // Hot boundary
-                new_grid[li][j] = 100.0;
-            } else {
-                grid[li][j]     = 0.0;     // Interior starts cold
-                new_grid[li][j] = 0.0;
-            }
-        }
-    }
-    // Clear the ghost rows; they get filled by the halo exchange.
-    for (int j = 0; j < NY; j++) {
-        grid[0][j] = 0.0;     new_grid[0][j] = 0.0;
-        grid[local_nrows+1][j] = 0.0;  new_grid[local_nrows+1][j] = 0.0;
-    }
+    int north = rank - 1;
+    int south = rank + 1;
 
-    // Heat source at the centre, on whichever rank owns that global row.
-    if (NX/2 >= offset && NX/2 <= offset + local_nrows - 1) {
-        int li = NX/2 - offset + 1;
-        grid[li][NY/2]     = 200.0;
-        new_grid[li][NY/2] = 200.0;
-    }
+    // Interior local rows (global boundary excluded), worked out once.
+    int first = (gstart == 0) ? 2 : 1;
+    int last  = (gstart + nrows - 1 == NX - 1) ? nrows - 1 : nrows;
 
-    // Neighbours above and below (-1 or size means none).
-    int up   = rank - 1;
-    int down = rank + 1;
+    // Inner rows do not touch a ghost row, so they can update during the
+    // exchange. Edge rows (1 and nrows) wait for their ghost row first.
+    int in_first = first > 2 ? first : 2;
+    int in_last  = last < nrows - 1 ? last : nrows - 1;
+
+    int edge[2], nedge = 0;
+    if (first == 1)               edge[nedge++] = 1;
+    if (nrows > 1 && last == nrows) edge[nedge++] = nrows;
 
     MPI_Barrier(MPI_COMM_WORLD);
     double start = MPI_Wtime();
 
     int iter = 0;
     double max_diff = 0.0;
-
     for (iter = 0; iter < MAX_ITER; iter++) {
-
-        // Start the halo exchange without blocking: post the receives for the two
-        // ghost rows and the sends of our edge rows, then carry on. Rank 0 and the
-        // last rank skip the missing side; with one process there is nothing here.
         MPI_Request reqs[4];
         MPI_Status  stats[4];
-        int nreq = 0;
-        if (up >= 0) {
-            MPI_Irecv(grid[0], NY, MPI_DOUBLE, up, TAG_DOWN,
-                      MPI_COMM_WORLD, &reqs[nreq++]);
-            MPI_Isend(grid[1], NY, MPI_DOUBLE, up, TAG_UP,
-                      MPI_COMM_WORLD, &reqs[nreq++]);
-        }
-        if (down < size) {
-            MPI_Irecv(grid[local_nrows+1], NY, MPI_DOUBLE, down, TAG_UP,
-                      MPI_COMM_WORLD, &reqs[nreq++]);
-            MPI_Isend(grid[local_nrows], NY, MPI_DOUBLE, down, TAG_DOWN,
-                      MPI_COMM_WORLD, &reqs[nreq++]);
-        }
+        int nreq = post_halo(grid, nrows, north, south, nprocs, reqs);
 
-        // Update the inner rows (2..local_nrows-1) while the messages are in
-        // flight; these don't touch the ghost rows. The largest change is tracked
-        // here in the same loop so there's no separate pass. The rows being sent
-        // (1 and local_nrows) are only read, not written, so the sends stay valid.
-        double local_max = 0.0;
-        for (int li = 2; li <= local_nrows-1; li++) {
-            int gi = offset + li - 1;
-            if (gi < 1 || gi > NX-2) continue;          // global boundary row
-            for (int j = 1; j < NY-1; j++) {
-                new_grid[li][j] = (grid[li-1][j] +
-                                   grid[li+1][j] +
-                                   grid[li][j-1] +
-                                   grid[li][j+1]) / 4.0;
-                double diff = fabs(new_grid[li][j] - grid[li][j]);
-                if (diff > local_max) local_max = diff;
-            }
-        }
+        // Overlap: compute the inner rows while the ghost rows are in flight.
+        double local_diff = sweep_rows(new_grid, grid, in_first, in_last);
 
-        // Wait for the ghost rows, then do the two edge rows that need them. The
-        // local_nrows > 1 guard avoids updating one row twice when a rank owns one.
+        // Now the ghost rows have arrived; finish the edge rows.
         MPI_Waitall(nreq, reqs, stats);
-
-        int edge_rows[2];
-        int n_edges = 0;
-        edge_rows[n_edges++] = 1;
-        if (local_nrows > 1) edge_rows[n_edges++] = local_nrows;
-        for (int e = 0; e < n_edges; e++) {
-            int li = edge_rows[e];
-            int gi = offset + li - 1;
-            if (gi < 1 || gi > NX-2) continue;          // global boundary row
-            for (int j = 1; j < NY-1; j++) {
-                new_grid[li][j] = (grid[li-1][j] +
-                                   grid[li+1][j] +
-                                   grid[li][j-1] +
-                                   grid[li][j+1]) / 4.0;
-                double diff = fabs(new_grid[li][j] - grid[li][j]);
-                if (diff > local_max) local_max = diff;
-            }
+        for (int e = 0; e < nedge; e++) {
+            double d = sweep_rows(new_grid, grid, edge[e], edge[e]);
+            if (d > local_diff) local_diff = d;
         }
 
-        // Reduce to the global maximum so every rank stops on the same iteration.
-        MPI_Allreduce(&local_max, &max_diff, 1, MPI_DOUBLE, MPI_MAX,
+        // Global max so every rank agrees and they all stop together.
+        MPI_Allreduce(&local_diff, &max_diff, 1, MPI_DOUBLE, MPI_MAX,
                       MPI_COMM_WORLD);
 
-        // Swap grids (pointer swap, like the serial code).
-        double **temp = grid;
-        grid = new_grid;
-        new_grid = temp;
-
+        double **tmp = grid; grid = new_grid; new_grid = tmp;
         if (max_diff < TOLERANCE) break;
     }
 
     MPI_Barrier(MPI_COMM_WORLD);
-    double end = MPI_Wtime();
-    double time_taken = end - start;
+    double time_taken = MPI_Wtime() - start;
 
-    // Rank 0 prints the results, same format as the serial program.
     if (rank == 0) {
         printf("Converged after %d iterations\n", iter + 1);
         printf("Final maximum change: %e\n", max_diff);
         printf("Execution time: %.4f seconds\n", time_taken);
     }
 
-    free_local_grid(grid, total_rows);
-    free_local_grid(new_grid, total_rows);
+    grid_free(grid, nrows + 2);
+    grid_free(new_grid, nrows + 2);
 
     MPI_Finalize();
     return 0;
