@@ -4,5 +4,10 @@
 a.out
 *.exe
 
+# Compiled executables
+heat_mpi
+heat_mpi_optimized
+heat_openmp
+
 # Editor
 .vscode/
