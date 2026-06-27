@@ -3,75 +3,63 @@ Student ID: A24CS0039
 
 Explanation of my optimization strategy:
 
-My optimized MPI solution (heat_mpi_optimized.c) improves on the Part 1 version
-(heat_mpi.c) with two changes, both of which leave the numerical result exactly
-unchanged: at every process count it still prints "Converged after 10001
-iterations" and "Final maximum change: 1.273176e-02", matching the serial
-baseline.
+I made two changes to my first MPI version (heat_mpi.c) to get the optimized one
+(heat_mpi_optimized.c). Neither change affects the answer: both still print
+"Converged after 10001 iterations" and "Final maximum change: 1.273176e-02", the
+same as the serial program.
 
-The first optimization fuses the convergence measurement into the Jacobi sweep.
-The Part 1 version mirrors the serial program: it first sweeps the whole local
-grid to compute the new temperatures, and then makes a second full pass over the
-same interior cells to find the largest change, fabs(new - old), used for the
-convergence test. That second pass reads every interior cell again, so each
-iteration streams the grid through memory twice. In the optimized version the
-maximum change is computed inline, in the same loop that produces each new cell
-value, so the separate pass is removed entirely. Because the maximum of
-fabs(new - old) does not depend on the order in which the cells are visited, the
-value passed to MPI_Allreduce is identical to before; only the redundant memory
-traffic is gone. This roughly halves the per-iteration work over the grid, and
-because this stencil kernel is limited by how fast memory can be streamed rather
-than by raw arithmetic, it is the change that produces most of the measured
-speedup.
+The first change is finding the largest change inside the Jacobi sweep instead of
+in a separate loop. My first version follows the serial layout: it sweeps the grid
+to compute the new values, then loops over the grid a second time to work out the
+biggest change for the convergence test. That second loop reads every interior
+cell again, so each step goes over the whole grid twice. In the optimized version
+I compute the change in the same loop that produces each new value, so the second
+loop is gone. The biggest change is the same number either way (the order I look
+at the cells does not matter for a maximum), so the result does not change. Since
+this kind of stencil loop spends most of its time moving data in and out of
+memory, dropping a whole pass over the grid is where most of the speedup comes
+from.
 
-The second optimization overlaps the halo (ghost-row) exchange with computation
-using the non-blocking point-to-point routines from Module 6a. Part 1 used
-blocking MPI_Send / MPI_Recv, so a process must finish exchanging its edge rows
-before it can start the sweep and the communication time is fully exposed. The
-optimized version follows the three-phase pattern taught in the slides: (a) it
-posts MPI_Irecv for the two ghost rows and MPI_Isend of its two edge rows; (b)
-while those messages are in flight it computes all interior rows that do not
-depend on the ghost cells; (c) it calls MPI_Waitall and only then updates the two
-edge rows that need the freshly received ghost data. This is safe because the
-sweep reads from the old grid (which holds the send buffers) and writes only to
-the new grid, so the data being sent is never modified during the overlap. On
-this single shared-memory VM the benefit of the overlap is small, because a
-"message" between ranks is really just a fast in-memory copy and there is very
-little latency to hide. The overlap would matter much more on a real distributed
-cluster, where each halo exchange crosses the network and pays a startup latency
-t_s that is large compared with the per-word transfer cost (the T = t_s + t_w * L
-communication model from Module 2); there, hiding that latency behind computation
-removes a significant cost that would otherwise be fully exposed.
+The second change is overlapping the ghost-row exchange with computation. My first
+version uses blocking sends and receives, so a process has to finish swapping its
+edge rows before it can start any work. In the optimized version I post the
+receives and sends without blocking, then update all the inner rows that do not
+need the ghost rows while the messages are still travelling, and only wait for the
+exchange when I get to the two edge rows that actually need the ghost data. This is
+safe because I read from the old grid (which holds the rows being sent) and write
+into the new grid, so the data being sent is never changed while it is in flight.
+On this VM the gain from this is small, because all the processes share the same
+memory and a message is just a fast copy, so there is almost no waiting to hide. On
+a real cluster, where each exchange goes over the network and a message has a fixed
+startup cost on top of the transfer time, hiding that wait behind computation would
+matter a lot more.
 
 What worked well:
 
-Both optimizations preserved correctness exactly while clearly reducing the
-execution time. Measured wall-clock times (MPI_Wtime, 1000x1000 grid, this VM,
-best of several runs to reduce shared-machine noise) were:
+Both changes kept the result correct and made the program faster. I timed the loop
+with MPI_Wtime on a 1000x1000 grid on this machine, taking the best of a few runs
+because the VM is shared and the times jump around a bit:
 
-  Processes   Part 1 (s)   Optimized (s)   Speedup
-      1          12.50          8.23         1.52x
-      2           6.43          4.31         1.49x
-      4           3.30          2.58         1.28x
+  Processes   First version (s)   Optimized (s)   Speedup
+      1            12.50               8.23          1.52x
+      2             6.43               4.31          1.49x
+      4             3.30               2.58          1.28x
 
-The fused convergence check is responsible for most of the improvement: at one
-process there is no communication at all, yet the time still falls from 12.50 s
-to 8.23 s purely from removing the second pass over the grid. The non-blocking
-overlap contributes a smaller additional gain which, as expected on a
-shared-memory machine, is largely masked.
+Most of the gain comes from removing the second pass: at one process there is no
+communication at all, but the time still drops from 12.50 s to 8.23 s. The overlap
+adds a bit more on top of that, and as expected it does not help much on a single
+shared-memory machine.
 
 What challenges did you face:
 
-The main challenge was keeping the result bit-for-bit identical to the serial
-baseline while restructuring the computation. For the overlap I had to ensure the
-rows being sent (the first and last real rows) were only read and never written
-during phase (b), so the non-blocking sends always transmitted correct data; the
-two edge rows are therefore updated in a separate step after MPI_Waitall, with a
-guard so that a process owning only a single row does not update it twice. A more
-surprising difficulty was performance rather than correctness: when I first moved
-the per-row update into a helper function, gcc -O2 produced noticeably slower
-code and the "optimized" version was actually slower than Part 1 even at one
-process; inlining the update loops directly into the iteration restored the
-expected speed. Finally, verifying the work meant re-running every configuration
-(1, 2, 4 and 8 processes) and confirming that the printed iteration count and
-final maximum change matched the serial reference every time.
+The hardest part was keeping the result exactly the same as the serial program
+while moving the computation around. For the overlap I had to make sure the rows
+being sent (the first and last real rows) were only read, never written, while the
+messages were in flight, so I handle those two edge rows separately after the wait,
+with a check so a process that only owns one row does not update it twice. One thing
+that surprised me was a performance problem rather than a correctness one: when I
+first pulled the row update out into its own function, gcc -O2 produced slower code
+and the optimized version was actually slower than the first one even at a single
+process. Putting the loops back inline fixed it. To check everything I re-ran all of
+1, 2, 4 and 8 processes and confirmed the iteration count and final change matched
+the serial program every time.
